@@ -1,0 +1,29 @@
+# ---- Secrets ----
+.env
+.env.*
+configfiles/credentials.json
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# ---- Virtual envs ----
+.venv/
+venv/
+env/
+
+# ---- IDE / OS ----
+.vscode/
+.idea/
+*.code-workspace
+.DS_Store
+Thumbs.db
+
+# ---- Reports / Logs ----
+allure-results/
+allure-report/
+Reports/
+*.log

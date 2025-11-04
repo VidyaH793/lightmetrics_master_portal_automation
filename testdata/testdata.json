@@ -1,0 +1,39 @@
+{
+  "filters": [
+    "Past 3 days",
+    "Past 7 days",
+    "Past 14 days",
+    "Past 30 days",
+    "Custom"
+  ],
+  "custom_dates": [
+    {
+      "start_date": "06/01/2025",
+      "end_date": "06/20/2025"
+    }
+  ],
+  "customer_fleet_pairs": [
+    { "customer_name": "lmqatesting2", "fleet_name": "lmfleetAndroidTesting" }
+  ],
+  "expected_tiles": [
+    "TRIPS",
+    "DISTANCE",
+    "INCIDENTS PER 100 MILES",
+    "DURATION"
+  ],
+  "event_name": [
+    "Distracted Driving",
+    "Drowsy Driving",
+    "Forward Collision Warning",
+    "Harsh Acceleration",
+    "Harsh Braking",
+    "Harsh Cornering",
+    "Seatbelt Violation",
+    "Speed Limit Violation",
+    "Stop Sign Violation",
+    "Tailgating",
+    "Traffic Light Violation"
+  ],
+  "expected_version_master": "v5.27.1",
+  "expected_version_fleet": "v10.8.1"
+}

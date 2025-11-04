@@ -1,0 +1,307 @@
+pipeline {
+    agent any
+
+    tools {
+        allure 'Default-Allure'
+    }
+
+    parameters {
+        choice(
+            name: 'ENVIRONMENT',
+            choices: ['QA', 'BETA', 'PROD'],
+            description: 'Select environment to run tests'
+        )
+        text(
+            name: 'CUSTOMERS',
+            defaultValue: 'lmqatesting2\nlmqatesting1\nlmpresales',
+            description: 'Enter customer names separated by newline or comma'
+        )
+        string(
+            name: 'EXPECTED_VERSION_MASTER',
+            defaultValue: 'v5.27.1',
+            description: 'Expected Master Portal version'
+        )
+        string(
+            name: 'EXPECTED_VERSION_FLEET',
+            defaultValue: 'v10.8.1',
+            description: 'Expected Fleet Portal version'
+        )
+    }
+
+    environment {
+        PYTHON_VERSION        = '3.9.18'
+        ALLURE_RESULTS        = 'allure-results'
+        ALLURE_REPORT_FOLDER  = 'allure-report'
+        ALLURE_COMBINED_DIR   = 'allure-combined'
+        FINAL_REPORT_NAME     = 'allure-combined-report.html'
+        TEST_ENV              = "${params.ENVIRONMENT}"
+        PYENV_ROOT            = "$HOME/.pyenv"
+        PATH                  = "$HOME/.pyenv/bin:$HOME/.pyenv/shims:$PATH"
+        TESTDATA_FILE         = 'testdata/testdata.json'
+        SHARED_SHOTS_ROOT     = '/var/jenkins_home/shared/screenshots'
+    }
+
+    stages {
+        stage('Clean & Checkout') {
+            steps {
+                deleteDir()
+                checkout([$class: 'GitSCM',
+                    branches: [[name: '*/master']],
+                    userRemoteConfigs: [[
+                        url: 'https://github.com/Lightmetrics/lightmetrics_web_automation.git',
+                        credentialsId: 'github-pat'
+                    ]],
+                    extensions: [[$class: 'CleanBeforeCheckout']]
+                ])
+            }
+        }
+
+        stage('Print Build Parameters') {
+            steps {
+                echo "▶ Selected environment: ${params.ENVIRONMENT}"
+            }
+        }
+
+        stage('Setup Python & Dependencies') {
+            steps {
+                sh '''
+                    set -e
+                    echo "--- Setting up pyenv and Python ---"
+                    eval "$(pyenv init -)"
+                    if ! pyenv versions --bare | grep -q "^${PYTHON_VERSION}$"; then
+                        echo "--- Installing Python ${PYTHON_VERSION} ---"
+                        pyenv install "$PYTHON_VERSION"
+                    fi
+                    pyenv shell "$PYTHON_VERSION"
+                    python -m venv venv
+                    . venv/bin/activate
+                    pip install --upgrade pip
+                    pip install -r requirements.txt --force-reinstall
+                '''
+            }
+        }
+
+        stage('Validate Test Data JSON') {
+            steps {
+                sh '''
+                    echo "---- Checking test data file ----"
+                    if [ -f "$TESTDATA_FILE" ]; then
+                        echo "Found test data file at: $TESTDATA_FILE"
+                    else
+                        echo "WARNING: Test data file not found: $TESTDATA_FILE"
+                    fi
+                '''
+            }
+        }
+
+        stage('Clear Previous Screenshots') {
+            steps {
+                sh 'rm -rf reports/screenshots/* || true'
+            }
+        }
+
+       stage('Run Pytest for Specific Customer-Fleet Pairs') {
+            steps {
+                timeout(time: 720, unit: 'MINUTES') {
+                    withCredentials([usernamePassword(credentialsId: 'web-login',
+                                                      usernameVariable: 'WEB_USERNAME',
+                                                      passwordVariable: 'WEB_PASSWORD')]) {
+                        sh '''
+                            set +e
+                            . venv/bin/activate
+                            echo "--- Running tests in $TEST_ENV ---"
+
+                            pytest -s -v testcases/test_sanity_suite.py \
+                                --browser=chrome \
+                                --env=$TEST_ENV \
+                                --customers="$CUSTOMERS" \
+                                --expected_version_master "$EXPECTED_VERSION_MASTER" \
+                                --expected_version_fleet "$EXPECTED_VERSION_FLEET" \
+                                --username "$WEB_USERNAME" \
+                                --password "$WEB_PASSWORD" \
+                                --alluredir=$ALLURE_RESULTS
+
+                            TEST_EXIT_CODE=$?
+                            echo $TEST_EXIT_CODE > pytest_exit_code.txt
+                            exit 0
+                        '''
+                    }
+                }
+            }
+        }
+
+
+        stage('Verify Allure Results') {
+            steps {
+                sh '''
+                    echo "Checking allure-results directory..."
+                    if [ -d "$ALLURE_RESULTS" ] && [ "$(ls -A $ALLURE_RESULTS)" ]; then
+                        echo "Allure results exist:"
+                        ls -l $ALLURE_RESULTS | head -n 50
+                    else
+                        echo "Warning: No Allure results found in $ALLURE_RESULTS"
+                    fi
+                '''
+            }
+        }
+
+        stage('Publish Allure Report (Jenkins Sidebar)') {
+            steps {
+                sh 'rm -rf $ALLURE_REPORT_FOLDER || true'
+                allure(
+                    results: [[path: "${ALLURE_RESULTS}"]],
+                    reportBuildPolicy: 'ALWAYS'
+                )
+            }
+        }
+
+        stage('Create Combined Allure HTML') {
+            steps {
+                sh '''
+                    set -e
+                    . venv/bin/activate
+
+                    mkdir -p "$ALLURE_COMBINED_DIR"
+                    allure-combine "$ALLURE_REPORT_FOLDER" --dest "$ALLURE_COMBINED_DIR" --auto-create-folders
+
+                    if [ -f "$ALLURE_COMBINED_DIR/complete.html" ]; then
+                        mv "$ALLURE_COMBINED_DIR/complete.html" "${FINAL_REPORT_NAME}"
+                    fi
+
+                    echo "--- Verifying final report ---"
+                    ls -la "${FINAL_REPORT_NAME}" || true
+                '''
+            }
+        }
+
+        stage('Archive Reports') {
+            steps {
+                archiveArtifacts artifacts: "${FINAL_REPORT_NAME}", allowEmptyArchive: true
+                archiveArtifacts artifacts: 'Reports/html-report/report.html', allowEmptyArchive: true
+                archiveArtifacts artifacts: "${ALLURE_REPORT_FOLDER}/**", allowEmptyArchive: true
+                archiveArtifacts artifacts: "reports/screenshots/**", allowEmptyArchive: true
+            }
+        }
+
+        stage('Publish Screenshots (Sidebar)') {
+            steps {
+                script {
+                    def sharedDir = "${SHARED_SHOTS_ROOT}/${env.JOB_NAME}/${env.BUILD_NUMBER}"
+                    sh """
+                        set -e
+                        mkdir -p '${sharedDir}'
+                        cp -r reports/screenshots/* '${sharedDir}/' 2>/dev/null || true
+
+                        python - <<'PY'
+import os, glob, html
+d = os.environ['sharedDir']
+imgs = sorted(glob.glob(os.path.join(d, '*.png')))
+index = os.path.join(d, 'index.html')
+with open(index, 'w', encoding='utf-8') as f:
+    f.write('<h2>Screenshots</h2>')
+    if not imgs:
+        f.write('<p>No screenshots found.</p>')
+    for p in imgs:
+        name = os.path.basename(p)
+        f.write(f'<div style="margin:8px 0"><a href="{html.escape(name)}"><img src="{html.escape(name)}" style="max-width:600px"></a><br>{html.escape(name)}</div>')
+PY
+                    """, env: [sharedDir: sharedDir]
+
+                    publishHTML(target: [
+                        allowMissing: true,
+                        alwaysLinkToLastBuild: false,
+                        keepAll: true,
+                        reportDir: "${sharedDir}",
+                        reportFiles: 'index.html',
+                        reportName: '📸 Screenshots'
+                    ])
+                }
+            }
+        }
+
+        stage('Mark Build Result') {   // ✅ NEW STAGE
+            steps {
+                script {
+                    def exitCode = readFile('pytest_exit_code.txt').trim()
+                    echo "Final pytest exit code: ${exitCode}"
+                    if (exitCode != "0") {
+                        currentBuild.result = 'FAILURE'
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            echo 'Archiving Allure zips for email...'
+            sh '''
+                if [ -d "${ALLURE_RESULTS}" ]; then
+                    zip -qr ${WORKSPACE}/allure-results.zip ${ALLURE_RESULTS}/*
+                fi
+                if [ -d "${ALLURE_REPORT_FOLDER}" ]; then
+                    zip -qr ${WORKSPACE}/allure-report.zip ${ALLURE_REPORT_FOLDER}/*
+                fi
+            '''
+            archiveArtifacts artifacts: "allure-results.zip, allure-report.zip", allowEmptyArchive: true
+        }
+
+        success {
+            emailext(
+                to: "sathvik.bhat@lightmetrics.co, vidya.hampiholi@lightmetrics.co",
+                subject: "[${params.ENVIRONMENT}] ${env.JOB_NAME} #${env.BUILD_NUMBER} – SUCCESS",
+                body: """
+                    Hi Team,<br><br>
+                    The latest automation run for <b>${env.JOB_NAME}</b> completed successfully.<br>
+                    <b>Status:</b> SUCCESS<br>
+                    <b>Environment:</b> ${params.ENVIRONMENT}<br><br>
+                    <b>📊 Reports:</b><br>
+                    - <a href="${env.BUILD_URL}allure">Allure Report</a><br>
+                    - <a href="${env.BUILD_URL}Screenshots">Screenshots</a><br><br>
+                    Regards,<br>QA Automation
+                """,
+                mimeType: 'text/html',
+                attachmentsPattern: "Reports/html-report/report.html, allure-report.zip, allure-results.zip, ${FINAL_REPORT_NAME}"
+            )
+        }
+
+        unstable {
+            emailext(
+                to: "sathvik.bhat@lightmetrics.co, vidya.hampiholi@lightmetrics.co",
+                subject: "[${params.ENVIRONMENT}] ${env.JOB_NAME} #${env.BUILD_NUMBER} – UNSTABLE",
+                body: """
+                    Hi Team,<br><br>
+                    The automation run for <b>${env.JOB_NAME}</b> is <b>UNSTABLE</b>.<br>
+                    <b>Environment:</b> ${params.ENVIRONMENT}<br>
+                    <b>Build URL:</b> <a href="${env.BUILD_URL}">${env.BUILD_URL}</a><br><br>
+                    <b>📊 Reports:</b><br>
+                    - <a href="${env.BUILD_URL}allure">Allure Report</a><br>
+                    - <a href="${env.BUILD_URL}Screenshots">Screenshots</a><br><br>
+                    Attachments include HTML and Allure zip.<br><br>
+                    Regards,<br>QA Automation
+                """,
+                mimeType: 'text/html',
+                attachmentsPattern: "Reports/html-report/report.html, allure-report.zip, allure-results.zip, ${FINAL_REPORT_NAME}"
+            )
+        }
+
+        failure {
+            emailext(
+                to: "sathvik.bhat@lightmetrics.co, vidya.hampiholi@lightmetrics.co",
+                subject: "[${params.ENVIRONMENT}] ${env.JOB_NAME} #${env.BUILD_NUMBER} – FAILURE",
+                body: """
+                    Hi Team,<br><br>
+                    The automation run for <b>${env.JOB_NAME}</b> has <b>FAILED</b>.<br>
+                    <b>Environment:</b> ${params.ENVIRONMENT}<br>
+                    <b>Build URL:</b> <a href="${env.BUILD_URL}">${env.BUILD_URL}</a><br><br>
+                    <b>📊 Reports:</b><br>
+                    - <a href="${env.BUILD_URL}allure">Allure Report</a><br>
+                    - <a href="${env.BUILD_URL}Screenshots">Screenshots</a><br><br>
+                    Regards,<br>QA Automation
+                """,
+                mimeType: 'text/html',
+                attachmentsPattern: "Reports/html-report/report.html, allure-report.zip, allure-results.zip, ${FINAL_REPORT_NAME}"
+            )
+        }
+    }
+}
