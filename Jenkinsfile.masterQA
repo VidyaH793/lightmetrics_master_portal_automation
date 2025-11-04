@@ -111,7 +111,7 @@ pipeline {
                             . venv/bin/activate
                             echo "--- Running tests in $TEST_ENV ---"
 
-                            pytest -s -v testcases/test_sanity_suite.py \
+                            pytest -s -v testcases \
                                 --browser=chrome \
                                 --env=$TEST_ENV \
                                 --customers="$CUSTOMERS" \
